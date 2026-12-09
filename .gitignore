@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/
+*.mp4
+*.mov
+*.avi
+*_движение.png
+.DS_Store
