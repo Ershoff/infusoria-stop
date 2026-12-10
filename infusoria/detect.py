@@ -1,27 +1,24 @@
 # -*- coding: utf-8 -*-
 """Момент, когда инфузория в поле микроскопа перестала двигаться.
 
-Ролики сняты телефоном через окуляр. В кадре круглое светлое поле, тёмный
-ободок, царапины и мусор, а сама клетка — маленький тёмный объект, который
-плывёт по относительно ровному фону. Камера слегка плывёт, экспозиция прыгает.
-
-Скрипт не обводит клетку. Он находит круг окуляра, выбрасывает царапины и
-ободок и смотрит, сколько пикселей ровного фона ещё меняется от кадра к кадру.
-Пока инфузория плывёт, эта величина высокая. Когда она замирает и больше не
-срывается с места, величина падает до шума и остаётся там. Ответ — конец
-последней такой «живой» серии.
+Ролики сняты телефоном через окуляр. В начале камеру обычно наводят на образец:
+это не движение клетки. Дальше скрипт держит круг окуляра, вычитает общий
+сдвиг кадра и смотрит оптический поток только в ровном светлом центре.
+Пока клетка плывёт, там есть компактное движение. Остановка — конец
+последнего такого участка, когда центр уже остаётся тихим.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-_SAMPLE_STEP = 3
-_WIDTH = 520
+_SAMPLE_STEP = 2
+_WIDTH = 480
 
 
 @dataclass
@@ -62,21 +59,18 @@ def find_stop(
     if len(frames) < 8:
         raise ValueError(f"Слишком короткий или нечитаемый ролик: {path.name}")
 
-    stab = _stabilize(frames)
-    circle = _choose_circle(stab)
-    raw_t, raw_score = _motion_scores(stab, times, circle)
-    raw_score = _suppress_spikes(raw_score, raw_t)
-    smooth = _nanmedian_filter(raw_score, _odd_window(raw_t, 2.2))
-    threshold = _threshold(smooth, raw_t)
-    time_sec, confidence = _terminal_stop(raw_t, smooth, threshold, min_still_sec)
+    circle = _choose_circle(frames, times)
+    raw = _motion(frames, times, circle)
+    smooth = _smooth(times, raw, 2.5)
+    time_sec, confidence, threshold = _terminal_stop(times, smooth, min_still_sec)
 
     return StopResult(
         time_sec=time_sec,
-        duration_sec=float(times[-1]) if times else 0.0,
+        duration_sec=float(times[-1]) if len(times) else 0.0,
         confidence=confidence,
         fps=fps,
         frame_count=frame_count,
-        times=raw_t,
+        times=times,
         scores=smooth,
         threshold=threshold,
     )
@@ -108,7 +102,7 @@ def _read_frames(path: Path, step: int, width: int):
             times.append(index / fps)
         index += 1
     cap.release()
-    return frames, times, fps, frame_count
+    return frames, np.asarray(times, dtype=np.float64), fps, frame_count
 
 
 def _black_bar_rows(gray: np.ndarray) -> int:
@@ -125,284 +119,249 @@ def _black_bar_rows(gray: np.ndarray) -> int:
     return cut
 
 
-def _stabilize(frames: list[np.ndarray]) -> list[np.ndarray]:
-    """Вернуть кадры в координаты первого, чтобы дрожание телефона не было «движением»."""
-    stab = [frames[0]]
-    shift = np.zeros(2, dtype=np.float64)
-    prev = frames[0]
-    height, width = prev.shape
-    for frame in frames[1:]:
-        if frame.shape != (height, width):
-            frame = cv2.resize(frame, (width, height))
-        delta, response = cv2.phaseCorrelate(prev.astype(np.float32), frame.astype(np.float32))
-        if abs(delta[0]) < 8 and abs(delta[1]) < 8 and response > 0.08:
-            shift = shift + np.array(delta, dtype=np.float64)
-        matrix = np.float32([[1, 0, -shift[0]], [0, 1, -shift[1]]])
-        warped = cv2.warpAffine(
-            frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
-        )
-        stab.append(warped)
-        prev = frame
-    return stab
-
-
-def _choose_circle(frames: list[np.ndarray]) -> tuple[int, int, int] | None:
-    """Круг окуляра. Берём тот кадр, где ободок темнее середины сильнее всего."""
-    indexes = sorted({min(len(frames) - 1, int(len(frames) * part)) for part in (0.18, 0.35, 0.5, 0.68)})
-    candidates = [frames[i] for i in indexes]
+def _choose_circle(frames: list[np.ndarray], times: np.ndarray) -> tuple[float, float, float]:
+    """Круг окуляра по кадру, где образец уже стоит. Маленький круг — это мусор."""
+    dur = float(times[-1])
     best = None
-    best_contrast = 8.0
-    for image in candidates:
-        found = _fit_circle(image)
+    for frac in (0.42, 0.55, 0.30, 0.68):
+        moment = min(dur * frac, dur - 1.0)
+        if moment < 12:
+            moment = min(dur * 0.5, dur - 1.0)
+        idx = int(np.argmin(np.abs(times - moment)))
+        found = _fit_circle(frames[idx])
         if found is None:
             continue
-        contrast = _circle_contrast(image, *found)
-        if contrast > best_contrast:
-            best_contrast = contrast
+        if best is None or found[3] > best[3]:
             best = found
-    return best
+            if found[3] >= 40 and found[2] >= 130:
+                break
+    # Маленький контрастный круг — мусор у края. Тогда ищем пошире.
+    if best is not None and best[2] < 140:
+        for frac in (0.35, 0.5, 0.62, 0.25):
+            moment = min(max(12.0, dur * frac), dur - 1.0)
+            found = _fit_circle(frames[int(np.argmin(np.abs(times - moment)))])
+            if found is not None and found[3] >= 24 and found[2] > best[2]:
+                best = found
+    if best is None or best[2] < 120:
+        loose = _fit_large_circle(frames[len(frames) // 2])
+        if loose is not None and (best is None or loose[2] > best[2]):
+            return loose
+    if best is None:
+        height, width = frames[0].shape
+        return width / 2, height / 2, min(height, width) * 0.28
+    return best[0], best[1], best[2]
 
 
-def _fit_circle(gray: np.ndarray) -> tuple[int, int, int] | None:
-    """Центр светлого поля и радиус, на котором яркость падает к ободку.
-
-    Стол справа почти белый и связан с краем кадра, слева и снизу — чёрная
-    оправа. Середина между ними и есть окуляр.
-    """
-    height, width = gray.shape
-    paper = _flood_from_border(gray > 230, right=True, bottom=False, left=False)
-    border = _flood_from_border(gray < 28, right=False, bottom=True, left=True)
-    seed = (gray > 55) & ~paper & ~border
-    seed_u8 = cv2.morphologyEx(seed.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-    ys, xs = np.nonzero(seed_u8)
-    if len(xs) < 300:
+def _fit_circle(gray: np.ndarray):
+    """Круг, у которого середина светлая и ровная, а ободок темнее."""
+    blur = cv2.GaussianBlur(gray, (13, 13), 0)
+    height, width = blur.shape
+    dark = cv2.dilate((blur < 75).astype(np.uint8), np.ones((7, 7), np.uint8))
+    edge = (dark > 0) & (blur > 115)
+    ys, xs = np.nonzero(edge)
+    if len(xs) < 80:
         return None
-    cx = int(np.median(xs))
-    cy = int(np.median(ys))
+    pts = np.stack([xs[:: max(1, len(xs) // 900)], ys[:: max(1, len(xs) // 900)]], 1).astype(np.float64)
+    rng = np.random.default_rng(0)
     yy, xx = np.ogrid[:height, :width]
-    rad = np.hypot(xx - cx, yy - cy)
-    limit = int(min(cx, cy, width - 1 - cx, height - 1 - cy))
-    if limit < 30:
+    scale = width / 520.0
+    best = None
+    for _ in range(280):
+        tri = pts[rng.choice(len(pts), 3, replace=False)]
+        (x1, y1), (x2, y2), (x3, y3) = tri
+        det = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+        if abs(det) < 1e-3:
+            continue
+        cx = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / det
+        cy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / det
+        radius = math.hypot(x1 - cx, y1 - cy)
+        if not (100 * scale <= radius <= 200 * scale):
+            continue
+        if not (30 < cx < width - 15 and 25 < cy < height - 12):
+            continue
+        distance = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - radius)
+        inliers = distance < 8 * scale
+        if int(inliers.sum()) < 40:
+            continue
+        rad = np.hypot(xx - cx, yy - cy)
+        inside = rad < radius * 0.5
+        ring = (rad > radius * 0.90) & (rad < radius * 1.06)
+        if int(inside.sum()) < 80 or int(ring.sum()) < 30:
+            continue
+        contrast = float(blur[inside].mean() - blur[ring].mean())
+        bright = float((blur[inside] > 110).mean())
+        if contrast < 22 or bright < 0.7:
+            continue
+        patch = blur[int(max(0, cy - 12)) : int(min(height, cy + 13)), int(max(0, cx - 12)) : int(min(width, cx + 13))]
+        if float(patch.mean()) < 150 or float(patch.std()) > 22:
+            continue
+        angles = np.arctan2(pts[inliers, 1] - cy, pts[inliers, 0] - cx)
+        bins = np.histogram(angles, bins=12, range=(-math.pi, math.pi))[0]
+        cover = float((bins >= 3).mean())
+        if cover < 0.25:
+            continue
+        score = int(inliers.sum()) * contrast * (0.4 + cover)
+        if best is None or score > best[0]:
+            best = (score, float(cx), float(cy), float(radius), float(contrast))
+    return None if best is None else best[1:]
+
+
+def _fit_large_circle(gray: np.ndarray):
+    """Запасной круг, когда окуляр упёрт в край кадра и строгий поиск берёт мусор."""
+    blur = cv2.GaussianBlur(gray, (13, 13), 0)
+    height, width = blur.shape
+    dark = cv2.dilate((blur < 78).astype(np.uint8), np.ones((9, 9), np.uint8))
+    edge = (dark > 0) & (blur > 112)
+    ys, xs = np.nonzero(edge)
+    if len(xs) < 60:
         return None
-    profile = []
-    for radius in range(8, limit):
-        band = (rad >= radius - 1.5) & (rad < radius + 1.5)
-        if int(band.sum()) < 20:
-            break
-        profile.append(float(gray[band].mean()))
-    if len(profile) < 12:
-        return None
-    level = float(np.median(profile[:8]))
-    below = np.where(np.asarray(profile) < level * 0.62)[0]
-    radius = int(below[0]) + 8 if len(below) else 8 + len(profile) - 1
-    if radius < min(height, width) * 0.12 or radius > min(height, width) * 0.62:
-        return None
-    return cx, cy, radius
-
-
-def _flood_from_border(mask: np.ndarray, *, right: bool, bottom: bool, left: bool) -> np.ndarray:
-    height, width = mask.shape
-    image = mask.astype(np.uint8) * 255
-    flood = np.zeros((height + 2, width + 2), np.uint8)
-    seeds = []
-    if right:
-        seeds.extend((width - 1, y) for y in range(0, height, 3))
-    if left:
-        seeds.extend((0, y) for y in range(0, height, 3))
-    if bottom:
-        seeds.extend((x, height - 1) for x in range(0, width, 3))
-    for x, y in seeds:
-        if image[y, x] == 255:
-            cv2.floodFill(image, flood, (int(x), int(y)), 128)
-    return image == 128
-
-
-def _circle_contrast(gray: np.ndarray, cx: int, cy: int, radius: int) -> float:
-    height, width = gray.shape
+    pts = np.stack([xs[:: max(1, len(xs) // 800)], ys[:: max(1, len(xs) // 800)]], 1).astype(np.float64)
+    rng = np.random.default_rng(0)
     yy, xx = np.ogrid[:height, :width]
-    rad = np.hypot(xx - cx, yy - cy)
-    inside = rad <= radius * 0.55
-    ring = (rad >= radius * 0.9) & (rad <= radius * 1.08)
-    ring = ring & (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
-    if int(inside.sum()) < 200 or int(ring.sum()) < 40:
-        return -1e9
-    return float(gray[inside].mean() - gray[ring].mean())
+    scale = width / 520.0
+    best = None
+    for _ in range(360):
+        tri = pts[rng.choice(len(pts), 3, replace=False)]
+        (x1, y1), (x2, y2), (x3, y3) = tri
+        det = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+        if abs(det) < 1e-3:
+            continue
+        cx = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / det
+        cy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / det
+        radius = math.hypot(x1 - cx, y1 - cy)
+        if not (120 * scale <= radius <= 230 * scale):
+            continue
+        if not (-20 < cx < width + 20 and -10 < cy < height + 10):
+            continue
+        rad = np.hypot(xx - cx, yy - cy)
+        inside = (rad < radius * 0.42) & (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
+        ring = (rad > radius * 0.9) & (rad < radius * 1.08)
+        if int(inside.sum()) < 100 or int(ring.sum()) < 25:
+            continue
+        contrast = float(blur[inside].mean() - blur[ring].mean())
+        if contrast < 20 or float(blur[inside].mean()) < 140:
+            continue
+        support = float((np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - radius) < 9 * scale).mean())
+        if support < 0.08:
+            continue
+        score = radius * (contrast ** 0.5) * (0.5 + support)
+        if best is None or score > best[0]:
+            best = (score, float(cx), float(cy), float(radius))
+    return None if best is None else best[1:]
 
 
-def _motion_scores(frames, times, circle):
-    """Средняя разница самых живых пикселей ровного фона внутри окуляра."""
+def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, float, float]) -> np.ndarray:
+    """Компактное движение в светлом центре. Общий сдвиг кадра вычтен."""
     height, width = frames[0].shape
-    if circle is None:
-        mask = np.zeros((height, width), np.uint8)
-        cv2.ellipse(mask, (width // 2, height // 2), (width // 5, height // 5), 0, 0, 360, 255, -1)
+    cx, cy, radius = circle
+    pad = radius * 1.05
+    x0, y0 = int(max(0, cx - pad)), int(max(0, cy - pad))
+    x1, y1 = int(min(width, cx + pad)), int(min(height, cy + pad))
+    ref_i = int(np.argmin(np.abs(times - float(times[-1]) * 0.4)))
+    ref = frames[ref_i][y0:y1, x0:x1].astype(np.float32)
+    yy, xx = np.ogrid[:height, :width]
+    rad = np.hypot(xx - cx, yy - cy)
+    gx = cv2.Sobel(frames[ref_i], cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(frames[ref_i], cv2.CV_32F, 0, 1, ksize=3)
+    field = (rad < radius * 0.58) & (frames[ref_i] > 135) & (np.hypot(gx, gy) < 28)
+    if int(field.sum()) < 400:
+        field = rad < radius * 0.5
+
+    flow_engine = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+    scores = np.full(len(frames), np.nan)
+    kept: list[tuple[float, np.ndarray]] = []
+    for i, (frame, moment) in enumerate(zip(frames, times)):
+        piece = frame[y0:y1, x0:x1].astype(np.float32)
+        if piece.shape != ref.shape:
+            continue
+        (dx, dy), response = cv2.phaseCorrelate(ref, piece)
+        if response < 0.03 or math.hypot(dx, dy) > 42:
+            continue
+        matrix = np.float32([[1, 0, -dx], [0, 1, -dy]])
+        aligned = cv2.warpAffine(frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        earlier = None
+        for previous_t, previous in reversed(kept):
+            if moment - previous_t >= 0.35:
+                earlier = previous
+                break
+        kept.append((float(moment), aligned))
+        if len(kept) > 14:
+            kept.pop(0)
+        if earlier is None:
+            continue
+        flow = flow_engine.calc(earlier, aligned, None)
+        magnitude = np.hypot(flow[..., 0], flow[..., 1]).astype(np.float32)
+        local = cv2.GaussianBlur(magnitude, (0, 0), 2.2)
+        broad = cv2.GaussianBlur(magnitude, (0, 0), 16)
+        values = (local - broad)[field]
+        if values.size and float(np.median(magnitude[field])) < 8:
+            scores[i] = float(np.percentile(values, 99.2))
+    return scores
+
+
+def _smooth(times: np.ndarray, values: np.ndarray, half: float) -> np.ndarray:
+    out = np.full(len(values), np.nan, dtype=np.float64)
+    for i, moment in enumerate(times):
+        window = (times >= moment - half) & (times <= moment + half) & np.isfinite(values)
+        if int(window.sum()) >= 4:
+            out[i] = float(np.median(values[window]))
+    return out
+
+
+def _runs(mask: np.ndarray, times: np.ndarray, gap: float) -> list[tuple[int, int]]:
+    idx = np.nonzero(mask)[0]
+    if len(idx) == 0:
+        return []
+    found = []
+    start = end = int(idx[0])
+    for i in idx[1:]:
+        i = int(i)
+        if times[i] - times[end] > gap:
+            found.append((start, end))
+            start = i
+        end = i
+    found.append((start, end))
+    return found
+
+
+def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
+    """Конец последнего участка, после которого центр остаётся тихим.
+
+    Начало ролика в порог не входит: там наводят образец. Всплеск без
+    последующей тишины — толчок камеры в конце записи, его не берём.
+    """
+    usable = (times > 18) & np.isfinite(scores)
+    if int(usable.sum()) < 20:
+        return None, 0.0, 0.0
+    floor = float(np.percentile(scores[usable], 12))
+    peak = float(np.percentile(scores[usable], 99))
+    span = peak - floor
+    if span < 0.03:
+        return None, 0.0, floor
+    active_line = floor + 0.36 * span
+    quiet_line = float(np.percentile(scores[usable], 35))
+    alive = usable & (scores > active_line)
+    confirmed: list[float] = []
+    for start, end in _runs(alive, times, 4.0):
+        if times[end] - times[start] < 1.0:
+            continue
+        for i in range(end, len(times)):
+            if times[i] + min_still > times[-1] + 0.5:
+                break
+            window = (times >= times[i]) & (times < times[i] + min_still) & np.isfinite(scores)
+            if int(window.sum()) < 3:
+                continue
+            if float(np.median(scores[window])) <= quiet_line:
+                confirmed.append(float(times[i]))
+                break
+    if not confirmed:
+        return None, 0.0, quiet_line
+
+    stop = confirmed[-1]
+    before = scores[(times >= stop - 10) & (times < stop) & np.isfinite(scores)]
+    after = scores[(times >= stop) & (times < stop + min_still) & np.isfinite(scores)]
+    if len(before) == 0 or len(after) == 0 or float(np.median(before)) <= 1e-6:
+        confidence = 0.5
     else:
-        cx, cy, radius = circle
-        mask = np.zeros((height, width), np.uint8)
-        cv2.circle(mask, (cx, cy), max(8, int(radius * 0.84)), 255, -1)
-
-    # Царапины и прилипший мусор дают ложную дрожь на любом сдвиге камеры.
-    # У клетки, наоборот, фон под ней ровный: в усреднённом кадре её нет.
-    sample = np.stack(frames[:: max(1, len(frames) // 40)]).astype(np.float32)
-    median = np.median(sample, axis=0)
-    grad_x = cv2.Sobel(median, cv2.CV_32F, 1, 0, ksize=3)
-    grad_y = cv2.Sobel(median, cv2.CV_32F, 0, 1, ksize=3)
-    smooth = (mask > 0) & (np.hypot(grad_x, grad_y) < 36)
-    if int(smooth.sum()) < 200:
-        smooth = mask > 0
-
-    scores = []
-    score_times = []
-    prev = None
-    hot_count = max(8, int(0.008 * int(smooth.sum())))
-    for frame, t in zip(frames, times):
-        level = float(np.median(frame[mask > 0]))
-        normalized = frame.astype(np.float32) - level
-        if prev is not None:
-            delta = np.abs(normalized - prev)
-            values = delta[smooth]
-            # Весь круг дёрнулся разом — это телефон, а не клетка.
-            if float(np.median(values)) > 12:
-                scores.append(np.nan)
-            else:
-                top = np.partition(values, -hot_count)[-hot_count:]
-                scores.append(float(top.mean()))
-            score_times.append(t)
-        prev = normalized
-    return np.asarray(score_times, dtype=np.float64), np.asarray(scores, dtype=np.float64)
-
-
-def _odd_window(times: np.ndarray, seconds: float) -> int:
-    if len(times) < 2:
-        return 3
-    dt = float(np.median(np.diff(times)))
-    window = int(round(seconds / max(dt, 1e-3)))
-    window = max(3, window)
-    if window % 2 == 0:
-        window += 1
-    return window
-
-
-def _nanmedian_filter(values: np.ndarray, window: int) -> np.ndarray:
-    if len(values) == 0:
-        return values.copy()
-    half = window // 2
-    out = np.empty(len(values), dtype=np.float64)
-    for i in range(len(values)):
-        chunk = values[max(0, i - half) : min(len(values), i + half + 1)]
-        chunk = chunk[np.isfinite(chunk)]
-        out[i] = float(np.median(chunk)) if len(chunk) else np.nan
-    return out
-
-
-def _suppress_spikes(scores: np.ndarray, times: np.ndarray) -> np.ndarray:
-    """Толчок телефона даёт короткий пик на всём поле. Клетка так не умеет."""
-    if len(scores) < 5:
-        return scores.copy()
-    base = _nanmedian_filter(scores, _odd_window(times, 8.0))
-    out = scores.copy()
-    finite = np.isfinite(out) & np.isfinite(base)
-    limit = np.maximum(base * 3.2, base + 14)
-    out[finite & (out > limit)] = np.nan
-    return out
-
-
-def _threshold(scores: np.ndarray, times: np.ndarray) -> float:
-    finite = scores[np.isfinite(scores) & (times >= times[0] + 3.0)]
-    if len(finite) < 8:
-        finite = scores[np.isfinite(scores)]
-    if len(finite) == 0:
-        return 1.0
-    # Пол — самые тихие секунды ролика. Порог чуть выше него:
-    # так отмечается само замирание, а не первое замедление.
-    floor = float(np.percentile(finite, 8))
-    capped = finite[finite <= np.percentile(finite, 90)]
-    active = float(np.percentile(capped if len(capped) else finite, 72))
-    return floor + 0.14 * max(active - floor, 0.0)
-
-
-def _terminal_stop(times, scores, threshold, min_still_sec):
-    if len(scores) == 0 or not np.any(np.isfinite(scores)):
-        return None, 0.0
-
-    known = np.isfinite(scores)
-    quiet = known & (scores <= threshold)
-    # Короткая вспышка внутри тишины не разрывает остановку.
-    quiet = _fill_internal_gaps(quiet, times, 2.0)
-
-    runs = _true_runs(quiet, times)
-    runs = [run for run in runs if run[2] >= min_still_sec]
-    if not runs:
-        return None, 0.0
-    # Остановка — не любая длинная тишина, а та, где поле стало настолько
-    # же тихим, как в самый спокойный кусок ролика. Если таких несколько,
-    # берём более раннюю: это первое замирание, а не поздний толчок камеры.
-    ranked = []
-    for start, end, length in runs:
-        before = scores[:start]
-        before = before[np.isfinite(before)]
-        if len(before) < 3 or float(np.median(before)) < threshold * 1.35:
-            continue
-        during = scores[start:end]
-        during = during[np.isfinite(during)]
-        if len(during) == 0:
-            continue
-        ranked.append((float(np.median(during)), -length, start, end))
-    if not ranked:
-        return None, 0.0
-    best_level = min(item[0] for item in ranked)
-    close = [item for item in ranked if item[0] <= best_level * 1.2 + 0.5]
-    # Из одинаково тихих кусков берём тот, что начался раньше:
-    # это первое замирание, а не поздний сдвиг камеры.
-    close.sort(key=lambda item: item[2])
-    _quiet_level, _neg_len, start, end = close[0]
-    stop_at = float(times[start])
-    before = scores[:start]
-    before = before[np.isfinite(before) & (before > threshold)]
-    during = scores[start:end]
-    during = during[np.isfinite(during)]
-    if len(before) == 0 or len(during) == 0:
-        return None, 0.0
-    active_level = float(np.median(before))
-    quiet_level = float(np.median(during))
-    if active_level <= 1e-6:
-        return None, 0.0
-    confidence = float(np.clip((active_level - quiet_level) / active_level, 0.0, 1.0))
-    if confidence < 0.2:
-        return None, confidence
-    return stop_at, confidence
-
-
-def _true_runs(mask: np.ndarray, times: np.ndarray) -> list[tuple[int, int, float]]:
-    runs = []
-    index = 0
-    while index < len(mask):
-        if not mask[index]:
-            index += 1
-            continue
-        end = index
-        while end < len(mask) and mask[end]:
-            end += 1
-        length = float(times[end - 1] - times[index])
-        runs.append((index, end, length))
-        index = end
-    return runs
-
-
-def _fill_internal_gaps(mask: np.ndarray, times: np.ndarray, max_gap: float) -> np.ndarray:
-    """Заполнить короткие дырки False внутри серии True. Края серии не трогает."""
-    out = mask.copy()
-    index = 0
-    while index < len(out):
-        if out[index]:
-            index += 1
-            continue
-        end = index
-        while end < len(out) and not out[end]:
-            end += 1
-        has_before = index > 0 and out[index - 1]
-        has_after = end < len(out) and out[end]
-        if has_before and has_after and float(times[end - 1] - times[index]) <= max_gap:
-            out[index:end] = True
-        index = end
-    return out
-
+        confidence = float(np.clip((np.median(before) - np.median(after)) / np.median(before), 0.0, 1.0))
+    return stop, confidence, quiet_line
