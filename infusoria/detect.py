@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """Момент, когда инфузория в поле микроскопа перестала двигаться.
 
-Ролики сняты телефоном через окуляр. В начале камеру обычно наводят на образец:
-это не движение клетки. Дальше скрипт держит круг окуляра, вычитает общий
-сдвиг кадра и смотрит оптический поток только в ровном светлом центре.
-Пока клетка плывёт, там есть компактное движение. Остановка — конец
-последнего такого участка, когда центр уже остаётся тихим.
+Два этапа. Сначала по компактному движению в светлом центре окуляра
+находим конец сильного плавания (наводка образца в начале не считается).
+Потом в окне вокруг этой оценки следим за самой тёмной клеткой: вычитаем
+скользящий фон, держим компактное пятно и смотрим, когда оно перестаёт
+смещаться. Если трек клетки молчит, остаётся оценка по потоку.
 """
 
 from __future__ import annotations
@@ -60,18 +60,30 @@ def find_stop(
         raise ValueError(f"Слишком короткий или нечитаемый ролик: {path.name}")
 
     circle = _choose_circle(frames, times)
-    raw = _motion(frames, times, circle)
-    smooth = _smooth(times, raw, 2.5)
-    time_sec, confidence, threshold = _terminal_stop(times, smooth, min_still_sec)
+    # Поток считаем к одному опорному кадру — так короткие смерти стабильнее.
+    flow = _motion_to_ref(frames, times, circle)
+    flow_smooth = _smooth(times, flow, 2.5)
+    rough, _conf, flow_thr = _flow_stop(times, flow_smooth, min_still_sec)
+
+    # Клетку ведём на покадровом выравнивании — иначе на длинных роликах
+    # теряется регистрация и хвост плавания.
+    aligned, shifts, centers = _align_sequence(frames, times, circle)
+    cell = _cell_activity(aligned, times, centers, circle[2], shifts)
+    cell_smooth = _smooth(times, cell, 2.0)
+    stop, confidence, threshold = _hybrid_stop(
+        times, flow_smooth, cell_smooth, rough, flow_thr, min_still_sec
+    )
+
+    plot_scores = np.where(np.isfinite(cell_smooth), cell_smooth, flow_smooth)
 
     return StopResult(
-        time_sec=time_sec,
+        time_sec=stop,
         duration_sec=float(times[-1]) if len(times) else 0.0,
         confidence=confidence,
         fps=fps,
         frame_count=frame_count,
         times=times,
-        scores=smooth,
+        scores=plot_scores,
         threshold=threshold,
     )
 
@@ -106,7 +118,6 @@ def _read_frames(path: Path, step: int, width: int):
 
 
 def _black_bar_rows(gray: np.ndarray) -> int:
-    """Чёрная полоса плеера внизу кадра. Её не надо путать с полем микроскопа."""
     rows = gray.mean(axis=1)
     cut = 0
     for value in rows[::-1]:
@@ -120,7 +131,6 @@ def _black_bar_rows(gray: np.ndarray) -> int:
 
 
 def _choose_circle(frames: list[np.ndarray], times: np.ndarray) -> tuple[float, float, float]:
-    """Круг окуляра по кадру, где образец уже стоит. Маленький круг — это мусор."""
     dur = float(times[-1])
     best = None
     for frac in (0.42, 0.55, 0.30, 0.68):
@@ -135,7 +145,6 @@ def _choose_circle(frames: list[np.ndarray], times: np.ndarray) -> tuple[float, 
             best = found
             if found[3] >= 40 and found[2] >= 130:
                 break
-    # Маленький контрастный круг — мусор у края. Тогда ищем пошире.
     if best is not None and best[2] < 140:
         for frac in (0.35, 0.5, 0.62, 0.25):
             moment = min(max(12.0, dur * frac), dur - 1.0)
@@ -153,7 +162,6 @@ def _choose_circle(frames: list[np.ndarray], times: np.ndarray) -> tuple[float, 
 
 
 def _fit_circle(gray: np.ndarray):
-    """Круг, у которого середина светлая и ровная, а ободок темнее."""
     blur = cv2.GaussianBlur(gray, (13, 13), 0)
     height, width = blur.shape
     dark = cv2.dilate((blur < 75).astype(np.uint8), np.ones((7, 7), np.uint8))
@@ -192,7 +200,10 @@ def _fit_circle(gray: np.ndarray):
         bright = float((blur[inside] > 110).mean())
         if contrast < 22 or bright < 0.7:
             continue
-        patch = blur[int(max(0, cy - 12)) : int(min(height, cy + 13)), int(max(0, cx - 12)) : int(min(width, cx + 13))]
+        patch = blur[
+            int(max(0, cy - 12)) : int(min(height, cy + 13)),
+            int(max(0, cx - 12)) : int(min(width, cx + 13)),
+        ]
         if float(patch.mean()) < 150 or float(patch.std()) > 22:
             continue
         angles = np.arctan2(pts[inliers, 1] - cy, pts[inliers, 0] - cx)
@@ -207,7 +218,6 @@ def _fit_circle(gray: np.ndarray):
 
 
 def _fit_large_circle(gray: np.ndarray):
-    """Запасной круг, когда окуляр упёрт в край кадра и строгий поиск берёт мусор."""
     blur = cv2.GaussianBlur(gray, (13, 13), 0)
     height, width = blur.shape
     dark = cv2.dilate((blur < 78).astype(np.uint8), np.ones((9, 9), np.uint8))
@@ -250,8 +260,57 @@ def _fit_large_circle(gray: np.ndarray):
     return None if best is None else best[1:]
 
 
-def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, float, float]) -> np.ndarray:
-    """Компактное движение в светлом центре. Общий сдвиг кадра вычтен."""
+def _align_sequence(frames, times, circle):
+    """Выравнивание кадр-к-кадру: круг едет за камерой, поздние кадры не теряются."""
+    height, width = frames[0].shape
+    cx, cy, radius = circle
+    aligned: list[np.ndarray | None] = [frames[0]]
+    shifts = np.zeros(len(frames), dtype=np.float64)
+    centers = np.zeros((len(frames), 2), dtype=np.float64)
+    centers[0] = (cx, cy)
+    for i in range(1, len(frames)):
+        prev = frames[i - 1]
+        frame = frames[i]
+        if frame.shape != prev.shape:
+            aligned.append(None)
+            shifts[i] = np.nan
+            centers[i] = centers[i - 1]
+            continue
+        (dx, dy), response = cv2.phaseCorrelate(prev.astype(np.float32), frame.astype(np.float32))
+        step = math.hypot(dx, dy)
+        shifts[i] = step
+        if response >= 0.03 and step <= 16:
+            centers[i] = centers[i - 1] + (dx, dy)
+        else:
+            centers[i] = centers[i - 1]
+        # накопленный сдвиг от первого кадра
+        total = centers[i] - centers[0]
+        if response < 0.03 or step > 18:
+            aligned.append(None)
+            continue
+        matrix = np.float32([[1, 0, -total[0]], [0, 1, -total[1]]])
+        warped = cv2.warpAffine(
+            frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        aligned.append(warped)
+    return aligned, shifts, centers
+
+
+def _field_mask(gray: np.ndarray, cx: float, cy: float, radius: float) -> np.ndarray:
+    height, width = gray.shape
+    yy, xx = np.ogrid[:height, :width]
+    rad = np.hypot(xx - cx, yy - cy)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mask = (rad < radius * 0.58) & (gray > 130) & (np.hypot(gx, gy) < 32)
+    mask &= (xx >= 2) & (xx < width - 2) & (yy >= 2) & (yy < height - 2)
+    if int(mask.sum()) < 350:
+        mask = (rad < radius * 0.5) & (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
+    return mask
+
+
+def _motion_to_ref(frames, times, circle):
+    """Компактное движение относительно одного опорного кадра."""
     height, width = frames[0].shape
     cx, cy, radius = circle
     pad = radius * 1.05
@@ -259,14 +318,7 @@ def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, fl
     x1, y1 = int(min(width, cx + pad)), int(min(height, cy + pad))
     ref_i = int(np.argmin(np.abs(times - float(times[-1]) * 0.4)))
     ref = frames[ref_i][y0:y1, x0:x1].astype(np.float32)
-    yy, xx = np.ogrid[:height, :width]
-    rad = np.hypot(xx - cx, yy - cy)
-    gx = cv2.Sobel(frames[ref_i], cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(frames[ref_i], cv2.CV_32F, 0, 1, ksize=3)
-    field = (rad < radius * 0.58) & (frames[ref_i] > 135) & (np.hypot(gx, gy) < 28)
-    if int(field.sum()) < 400:
-        field = rad < radius * 0.5
-
+    field = _field_mask(frames[ref_i], cx, cy, radius)
     flow_engine = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
     scores = np.full(len(frames), np.nan)
     kept: list[tuple[float, np.ndarray]] = []
@@ -278,10 +330,10 @@ def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, fl
         if response < 0.03 or math.hypot(dx, dy) > 42:
             continue
         matrix = np.float32([[1, 0, -dx], [0, 1, -dy]])
-        aligned = cv2.warpAffine(frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        aligned = cv2.warpAffine(
+            frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
         earlier = None
-        # Сравниваем с кадром ~1 с назад: медленное плавание так видно лучше,
-        # чем на соседних кадрах, где клетка почти стоит на месте.
         for previous_t, previous in reversed(kept):
             if moment - previous_t >= 1.0:
                 earlier = previous
@@ -301,11 +353,93 @@ def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, fl
     return scores
 
 
+def _cell_activity(aligned, times, centers, radius, shifts):
+    """Активность самой клетки: энергия тёмного пятна × скорость смещения."""
+    height, width = aligned[0].shape if aligned[0] is not None else (1, 1)
+    cx0, cy0 = float(centers[0, 0]), float(centers[0, 1])
+    # Индексы годных кадров для скользящего фона.
+    good = [
+        i
+        for i, frame in enumerate(aligned)
+        if frame is not None and np.isfinite(shifts[i]) and shifts[i] < 12 and times[i] > 12
+    ]
+    if len(good) < 12:
+        return np.full(len(times), np.nan)
+
+    scores = np.full(len(times), np.nan)
+    prev_xy = None
+    prev_t = None
+    # Кэш фона: пересчитываем раз в ~2 с.
+    bg = None
+    bg_until = -1.0
+    for i in good:
+        moment = float(times[i])
+        frame = aligned[i]
+        assert frame is not None
+        if bg is None or moment >= bg_until:
+            # Фон — медиана кадров за 8–28 с до текущего: клетка ещё плавает и размазывается.
+            hist = [j for j in good if moment - 28 <= times[j] <= moment - 8]
+            if len(hist) < 8:
+                hist = [j for j in good if times[j] < moment - 2][-40:]
+            if len(hist) < 6:
+                continue
+            step = max(1, len(hist) // 24)
+            stack = np.stack([aligned[j].astype(np.float32) for j in hist[::step]])
+            bg = np.median(stack, axis=0)
+            bg_until = moment + 4.0
+        mask = _field_mask(frame, cx0, cy0, radius)
+        dark = np.clip(bg - frame.astype(np.float32), 0, None)
+        dark[~mask] = 0
+        dark = cv2.GaussianBlur(dark, (0, 0), 1.5)
+        vals = dark[mask]
+        if vals.size < 40:
+            prev_xy = None
+            continue
+        thr = max(5.0, float(np.percentile(vals, 99.3)))
+        blob = (dark >= thr).astype(np.uint8)
+        num, labels, stats, cents = cv2.connectedComponentsWithStats(blob, 8)
+        best = None
+        for lab in range(1, num):
+            area = int(stats[lab, cv2.CC_STAT_AREA])
+            if area < 3 or area > 100:
+                continue
+            bx = float(cents[lab, 0])
+            by = float(cents[lab, 1])
+            iy, ix = int(round(by)), int(round(bx))
+            if not (0 <= iy < height and 0 <= ix < width and mask[iy, ix]):
+                continue
+            strength = float(dark[labels == lab].mean()) * math.sqrt(area)
+            if prev_xy is not None:
+                dist = math.hypot(bx - prev_xy[0], by - prev_xy[1])
+                if dist > 30:
+                    continue
+                strength *= 1.2 - 0.6 * (dist / 30)
+            if best is None or strength > best[0]:
+                best = (strength, bx, by, area, lab)
+        if best is None:
+            prev_xy = None
+            continue
+        _strength, bx, by, area, lab = best
+        energy = float(dark[labels == lab].sum()) / max(area, 1)
+        speed = 0.0
+        if prev_xy is not None and prev_t is not None and 0.05 < moment - prev_t < 1.6:
+            jump = math.hypot(bx - prev_xy[0], by - prev_xy[1])
+            if jump < 28:
+                speed = jump / (moment - prev_t)
+        prev_xy = (bx, by)
+        prev_t = moment
+        # Считаем только смещение пятна. Стоячий мусор после смерти не двигается
+        # сам — у него «скорость» то нулевая, то телепорт, его отсекает порог jump.
+        if speed >= 1.6:
+            scores[i] = energy * (0.4 + min(speed, 30.0) / 30.0)
+    return scores
+
+
 def _smooth(times: np.ndarray, values: np.ndarray, half: float) -> np.ndarray:
     out = np.full(len(values), np.nan, dtype=np.float64)
     for i, moment in enumerate(times):
         window = (times >= moment - half) & (times <= moment + half) & np.isfinite(values)
-        if int(window.sum()) >= 4:
+        if int(window.sum()) >= 3:
             out[i] = float(np.median(values[window]))
     return out
 
@@ -326,12 +460,7 @@ def _runs(mask: np.ndarray, times: np.ndarray, gap: float) -> list[tuple[int, in
     return found
 
 
-def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
-    """Конец последнего участка, после которого центр остаётся тихим.
-
-    Начало ролика в порог не входит: там наводят образец. Всплеск без
-    последующей тишины — толчок камеры в конце записи, его не берём.
-    """
+def _flow_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
     usable = (times > 18) & np.isfinite(scores)
     if int(usable.sum()) < 20:
         return None, 0.0, 0.0
@@ -340,7 +469,6 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
     span = peak - floor
     if span < 0.03:
         return None, 0.0, floor
-    # Порог «ещё плывёт» невысокий: к концу клетка двигается слабее.
     active_line = floor + 0.18 * span
     quiet_line = float(np.percentile(scores[usable], 28))
     alive = usable & (scores > active_line)
@@ -351,7 +479,6 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
         if times[end] - times[start] < 0.8:
             continue
         height = float(np.nanmax(scores[start : end + 1]))
-        # Поздний слабый всплеск после долгой тишины — толчок камеры, не клетка.
         if last_end_t is not None and times[start] - last_end_t > 12 and height < peak_height * 0.55:
             continue
         peak_height = max(peak_height, height)
@@ -370,7 +497,6 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
             last_end_t = stop_here
     if not confirmed:
         return None, 0.0, quiet_line
-
     stop = confirmed[-1]
     before = scores[(times >= stop - 10) & (times < stop) & np.isfinite(scores)]
     after = scores[(times >= stop) & (times < stop + min_still) & np.isfinite(scores)]
@@ -379,3 +505,103 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
     else:
         confidence = float(np.clip((np.median(before) - np.median(after)) / np.median(before), 0.0, 1.0))
     return stop, confidence, quiet_line
+
+
+def _hybrid_stop(
+    times: np.ndarray,
+    flow: np.ndarray,
+    cell: np.ndarray,
+    rough: float | None,
+    flow_thr: float,
+    min_still: float,
+):
+    """Уточнить остановку по треку клетки в окне вокруг грубой оценки."""
+    if rough is None:
+        return _cell_stop_window(times, cell, 18.0, float(times[-1]), min_still, flow_thr)
+
+    lo = max(18.0, rough - 10.0)
+    hi = min(float(times[-1]), rough + 45.0)
+    refined, conf, thr = _cell_stop_window(times, cell, lo, hi, min_still, flow_thr)
+    if refined is None:
+        return rough, 0.45, flow_thr
+    if refined < rough - 6:
+        return rough, conf, thr
+    if refined <= rough + 8:
+        return refined, conf, thr
+    # Длинное продление: клетка плыла и до rough, и после, и к концу окна затихла.
+    prior = (times >= rough - 12) & (times <= rough) & np.isfinite(cell)
+    after = (times > rough) & (times <= refined) & np.isfinite(cell)
+    if int(prior.sum()) < 3 or int(after.sum()) < 6:
+        return rough, conf, thr
+    dt = max(float(np.median(np.diff(times))), 0.05)
+    coverage = float(after.sum()) * dt / max(refined - rough, 1.0)
+    if coverage < 0.22:
+        return rough, conf, thr
+    head = cell[(times > rough) & (times <= min(rough + 8, refined)) & np.isfinite(cell)]
+    tail = cell[(times >= max(rough, refined - 8)) & (times <= refined) & np.isfinite(cell)]
+    if len(head) < 3 or len(tail) < 3:
+        return rough, conf, thr
+    head_med = float(np.median(head))
+    tail_med = float(np.median(tail))
+    # Яркий остаток после грубой оценки — почти всегда мусор/царапина, не клетка.
+    # У настоящей клетки в этом месте энергия обычно единицы, не десятки.
+    if head_med > 20.0:
+        return rough, conf, thr
+    if tail_med > head_med * 1.05:
+        return rough, conf, thr
+    return refined, conf, thr
+
+
+def _cell_stop_window(
+    times: np.ndarray,
+    cell: np.ndarray,
+    lo: float,
+    hi: float,
+    min_still: float,
+    fallback_thr: float,
+):
+    usable = (times >= lo) & (times <= hi) & np.isfinite(cell)
+    if int(usable.sum()) < 10:
+        return None, 0.0, fallback_thr
+    floor = float(np.percentile(cell[usable], 18))
+    peak = float(np.percentile(cell[usable], 92))
+    span = peak - floor
+    if span < 0.5:
+        return None, 0.0, fallback_thr
+    active = floor + 0.28 * span
+    quiet = floor + 0.12 * span
+    alive = usable & (cell > active)
+    last = None
+    peak_h = 0.0
+    last_end = None
+    for start, end in _runs(alive, times, 4.0):
+        if times[end] - times[start] < 0.6:
+            continue
+        height = float(np.nanmax(cell[start : end + 1]))
+        if last_end is not None and times[start] - last_end > 14 and height < peak_h * 0.5:
+            continue
+        peak_h = max(peak_h, height)
+        stop_here = None
+        for i in range(end, len(times)):
+            if times[i] > hi + 1:
+                break
+            if times[i] + min_still > times[-1] + 0.5:
+                break
+            window = (times >= times[i]) & (times < times[i] + min_still) & np.isfinite(cell)
+            if int(window.sum()) < 3:
+                continue
+            if float(np.median(cell[window])) <= quiet:
+                stop_here = float(times[i])
+                break
+        if stop_here is not None:
+            last = stop_here
+            last_end = stop_here
+    if last is None:
+        return None, 0.0, quiet
+    before = cell[(times >= last - 8) & (times < last) & np.isfinite(cell)]
+    after = cell[(times >= last) & (times < last + min_still) & np.isfinite(cell)]
+    if len(before) == 0 or len(after) == 0 or float(np.median(before)) <= 1e-6:
+        confidence = 0.55
+    else:
+        confidence = float(np.clip((np.median(before) - np.median(after)) / np.median(before), 0.0, 1.0))
+    return last, confidence, quiet
