@@ -8,3 +8,8 @@ data/
 *.avi
 *_движение.png
 .DS_Store
+build/
+dist/
+*.spec
+InfusoriaStop/
+InfusoriaStop-Windows.zip

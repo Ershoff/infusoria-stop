@@ -280,12 +280,14 @@ def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, fl
         matrix = np.float32([[1, 0, -dx], [0, 1, -dy]])
         aligned = cv2.warpAffine(frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         earlier = None
+        # Сравниваем с кадром ~1 с назад: медленное плавание так видно лучше,
+        # чем на соседних кадрах, где клетка почти стоит на месте.
         for previous_t, previous in reversed(kept):
-            if moment - previous_t >= 0.35:
+            if moment - previous_t >= 1.0:
                 earlier = previous
                 break
         kept.append((float(moment), aligned))
-        if len(kept) > 14:
+        if len(kept) > 40:
             kept.pop(0)
         if earlier is None:
             continue
@@ -294,7 +296,7 @@ def _motion(frames: list[np.ndarray], times: np.ndarray, circle: tuple[float, fl
         local = cv2.GaussianBlur(magnitude, (0, 0), 2.2)
         broad = cv2.GaussianBlur(magnitude, (0, 0), 16)
         values = (local - broad)[field]
-        if values.size and float(np.median(magnitude[field])) < 8:
+        if values.size and float(np.median(magnitude[field])) < 10:
             scores[i] = float(np.percentile(values, 99.2))
     return scores
 
@@ -338,13 +340,22 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
     span = peak - floor
     if span < 0.03:
         return None, 0.0, floor
-    active_line = floor + 0.36 * span
-    quiet_line = float(np.percentile(scores[usable], 35))
+    # Порог «ещё плывёт» невысокий: к концу клетка двигается слабее.
+    active_line = floor + 0.18 * span
+    quiet_line = float(np.percentile(scores[usable], 28))
     alive = usable & (scores > active_line)
     confirmed: list[float] = []
-    for start, end in _runs(alive, times, 4.0):
-        if times[end] - times[start] < 1.0:
+    last_end_t = None
+    peak_height = 0.0
+    for start, end in _runs(alive, times, 5.0):
+        if times[end] - times[start] < 0.8:
             continue
+        height = float(np.nanmax(scores[start : end + 1]))
+        # Поздний слабый всплеск после долгой тишины — толчок камеры, не клетка.
+        if last_end_t is not None and times[start] - last_end_t > 12 and height < peak_height * 0.55:
+            continue
+        peak_height = max(peak_height, height)
+        stop_here = None
         for i in range(end, len(times)):
             if times[i] + min_still > times[-1] + 0.5:
                 break
@@ -352,8 +363,11 @@ def _terminal_stop(times: np.ndarray, scores: np.ndarray, min_still: float):
             if int(window.sum()) < 3:
                 continue
             if float(np.median(scores[window])) <= quiet_line:
-                confirmed.append(float(times[i]))
+                stop_here = float(times[i])
                 break
+        if stop_here is not None:
+            confirmed.append(stop_here)
+            last_end_t = stop_here
     if not confirmed:
         return None, 0.0, quiet_line
 
