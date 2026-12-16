@@ -19,6 +19,38 @@ from .detect import StopResult, find_stop
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv"}
 
+_LABEL_FONTS: dict[int, object] = {}
+
+
+def _label_font(size: int = 28):
+    cached = _LABEL_FONTS.get(size)
+    if cached is not None:
+        return cached
+    from PIL import ImageFont
+
+    for name in ("segoeui.ttf", "arial.ttf", "tahoma.ttf"):
+        path = Path(r"C:\Windows\Fonts") / name
+        if path.is_file():
+            font = ImageFont.truetype(str(path), size)
+            _LABEL_FONTS[size] = font
+            return font
+    font = ImageFont.load_default()
+    _LABEL_FONTS[size] = font
+    return font
+
+
+def _draw_label(frame_rgb: np.ndarray, text: str, origin: tuple[int, int]) -> np.ndarray:
+    """Подпись с кириллицей поверх кадра (OpenCV putText её не рисует)."""
+    from PIL import Image, ImageDraw
+
+    img = Image.fromarray(frame_rgb)
+    draw = ImageDraw.Draw(img)
+    font = _label_font(max(22, frame_rgb.shape[0] // 28))
+    x, y = origin
+    draw.text((x + 1, y + 1), text, font=font, fill=(80, 20, 20))
+    draw.text((x, y), text, font=font, fill=(255, 80, 80))
+    return np.asarray(img)
+
 
 def _clock(seconds: float | None) -> str:
     if seconds is None:
@@ -342,16 +374,7 @@ class InfusoriaApp(tk.Tk):
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         if self.stop_sec is not None and abs(seconds - self.stop_sec) <= 0.2:
             cv2.rectangle(frame, (8, 8), (frame.shape[1] - 8, frame.shape[0] - 8), (255, 80, 80), 4)
-            cv2.putText(
-                frame,
-                f"остановка {_clock(self.stop_sec)}",
-                (20, 42),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1.0,
-                (255, 80, 80),
-                2,
-                cv2.LINE_AA,
-            )
+            frame = _draw_label(frame, f"остановка {_clock(self.stop_sec)}", (20, 16))
         widget_w = max(self.video_label.winfo_width(), 320)
         widget_h = max(self.video_label.winfo_height(), 240)
         scale = min(widget_w / frame.shape[1], widget_h / frame.shape[0])
